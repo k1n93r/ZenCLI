@@ -14,39 +14,42 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
-using System.Threading.Tasks;
+using System.Threading;
 using System.Web.Script.Serialization;
 
 [assembly: AssemblyTitle("ZEN CLI")]
-[assembly: AssemblyDescription("AI coding agent in your terminal, powered by zendigikey.shop")]
+[assembly: AssemblyDescription("AI coding agent in your terminal, powered by ZendiKey")]
 [assembly: AssemblyCompany("ZendiKey")]
 [assembly: AssemblyProduct("ZEN CLI")]
-[assembly: AssemblyCopyright("Copyright 2026")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyCopyright("Copyright 2026 ZendiKey")]
+[assembly: AssemblyVersion("2.0.0.0")]
+[assembly: AssemblyFileVersion("2.0.0.0")]
+[assembly: AssemblyInformationalVersion("2.0.0")]
 
 namespace ZenCli
 {
     /// <summary>
-    /// `zenapi` = a thin launcher around the open-source OpenCode agent (MIT, github.com/anomalyco/opencode).
-    /// It signs the customer in with a ZEN code or sk- key, writes an isolated OpenCode config that only
-    /// talks to zendigikey.shop with the models of that key, then hands the terminal to OpenCode.
+    /// `zenapi` = ZEN CLI terminal coding agent powered by ZendiKey Gateway.
+    /// Signs the user in with a ZEN code, API key, or synced ZendiKey Setup credential,
+    /// writes an isolated engine configuration, and hands the terminal to ZEN Engine.
     /// </summary>
     internal static class Program
     {
-        internal const string Version = "1.0.0";
-        internal const string EngineVersion = "1.19.3";
-        internal const string Site = "https://zendigikey.shop";
+        internal const string Version = "2.0.0";
+        internal const string EngineVersion = "2.0.0";
+        internal const string Site = "https://api.zendigikey.shop";
+        internal const string FallbackSite = "https://zendigikey.shop";
         internal const string BaseUrl = Site + "/v1";
         internal const string ReleaseRepo = "k1n93r/ZenCLI";
 
         private static int Main(string[] args)
         {
-            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+            ConfigureTls();
             try
             {
                 Console.OutputEncoding = new UTF8Encoding(false);
                 Console.InputEncoding = new UTF8Encoding(false);
+                Console.Title = "ZEN CLI";
             }
             catch
             {
@@ -67,6 +70,10 @@ namespace ZenCli
                         return Status();
                     case "models":
                         return ListModels();
+                    case "model":
+                        return SelectModel(args.Length > 1 ? args[1] : null);
+                    case "doctor":
+                        return Doctor();
                     case "update":
                         return Updater.Update() ? 0 : 1;
                     case "install":
@@ -74,10 +81,12 @@ namespace ZenCli
                         return 0;
                     case "uninstall":
                         return Installer.Uninstall();
+                    case "--self-test":
+                        return SelfTests.Run();
                     case "version":
                     case "--version":
                     case "-v":
-                        Console.WriteLine("zenapi " + Version + " (engine OpenCode " + Engine.InstalledVersion() + ")");
+                        Console.WriteLine("ZEN CLI " + Version + " (engine " + Engine.InstalledVersion() + ")");
                         return 0;
                     case "help":
                     case "--help":
@@ -86,8 +95,7 @@ namespace ZenCli
                         return 0;
                 }
 
-                // Started by double-click from Downloads (or anywhere outside the install dir):
-                // install first so `zenapi` works from any terminal afterwards.
+                // Started by double-click outside the install folder: install cleanly first.
                 if (!Installer.IsRunningInstalled())
                 {
                     Installer.Install(false);
@@ -97,7 +105,7 @@ namespace ZenCli
             }
             catch (Exception ex)
             {
-                Ui.Error(ex.Message);
+                Ui.Error(Gateway.SanitizeMessage(ex.Message));
                 if (!Installer.IsRunningInstalled() && Environment.UserInteractive)
                 {
                     Ui.Pause();
@@ -106,9 +114,26 @@ namespace ZenCli
             }
         }
 
+        private static void ConfigureTls()
+        {
+            try
+            {
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)12288;
+            }
+            catch
+            {
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+            }
+        }
+
         private static int Launch()
         {
-            Account account = Store.Load();
+            bool imported;
+            Account account = Store.LoadOrImport(out imported);
+            if (imported)
+            {
+                Ui.Ok("Đã tự động đồng bộ key từ ZendiKey Setup.");
+            }
             if (account == null)
             {
                 Ui.Banner();
@@ -129,7 +154,7 @@ namespace ZenCli
             }
             catch (GatewayAuthException ex)
             {
-                Ui.Error("Key không còn dùng được: " + ex.Message);
+                Ui.Error("Key không còn dùng được: " + Gateway.SanitizeMessage(ex.Message));
                 Ui.Info("Gõ `zenapi login` để nhập mã/key mới.");
                 return 1;
             }
@@ -138,9 +163,9 @@ namespace ZenCli
                 models = Store.LoadModels();
                 if (models.Count == 0)
                 {
-                    throw new InvalidOperationException("Không lấy được danh sách model: " + ex.Message);
+                    throw new InvalidOperationException("Không lấy được danh sách model từ ZendiKey Gateway (" + Gateway.SanitizeMessage(ex.Message) + ").");
                 }
-                Ui.Warn("Không kết nối được zendigikey.shop (" + ex.Message + "), dùng danh sách model đã lưu.");
+                Ui.Warn("Không kết nối được ZendiKey Gateway (" + Gateway.SanitizeMessage(ex.Message) + "), dùng danh sách model đã lưu.");
             }
 
             if (models.Count == 0)
@@ -158,28 +183,33 @@ namespace ZenCli
             if (string.IsNullOrWhiteSpace(input))
             {
                 Console.WriteLine();
-                Console.Write("Nhập mã ZEN (ZEN-XXX-XXX-XXX) hoặc API key (sk-...): ");
+                Console.Write("Nhập mã ZEN (ZEN-XXX-XXX-XXX), API key (sk-...) hoặc link zendikey:// : ");
                 input = Console.ReadLine();
             }
-            input = (input ?? string.Empty).Trim();
-            if (input.Length == 0)
+
+            string extracted = Gateway.ExtractKeyOrCode(input);
+            if (extracted.Length == 0)
             {
-                Ui.Error("Chưa nhập mã hoặc key.");
+                string trimmed = (input ?? string.Empty).Trim();
+                if (trimmed.Length == 0)
+                {
+                    Ui.Error("Chưa nhập mã hoặc key.");
+                }
+                else
+                {
+                    Ui.Error("Không nhận ra định dạng. Mã có dạng ZEN-XXX-XXX-XXX, key có dạng sk-...");
+                }
                 return false;
             }
 
-            string key = input;
-            if (Gateway.IsZenCode(input))
+            string key = extracted;
+            if (Gateway.IsZenCode(extracted))
             {
-                Ui.Info("Đang đổi mã " + input.ToUpperInvariant() + " lấy key...");
-                ClaimResult claim = Gateway.Claim(input);
+                string code = Gateway.NormalizeCode(extracted);
+                Ui.Info("Đang đổi mã " + code + " lấy key...");
+                ClaimResult claim = Gateway.Claim(code);
                 key = claim.Key;
                 Ui.Ok((claim.Recovered ? "Lấy lại key thành công: " : "Nhận key thành công: ") + claim.Summary);
-            }
-            else if (!key.StartsWith("sk-", StringComparison.OrdinalIgnoreCase))
-            {
-                Ui.Error("Không nhận ra. Mã có dạng ZEN-XXX-XXX-XXX, key có dạng sk-...");
-                return false;
             }
 
             List<string> models;
@@ -189,13 +219,20 @@ namespace ZenCli
             }
             catch (Exception ex)
             {
-                Ui.Error("Key không hợp lệ: " + ex.Message);
+                Ui.Error("Key không hợp lệ: " + Gateway.SanitizeMessage(ex.Message));
                 return false;
             }
 
             Store.Save(key);
             Store.SaveModels(models);
-            Ui.Ok("Đăng nhập xong. Model của gói: " + string.Join(", ", models.ToArray()));
+
+            List<string> ordered = ModelCatalog.Order(models);
+            string preferred = ModelCatalog.PickDefault(ordered, Store.LoadPreferredModel());
+            Ui.Ok("Đăng nhập xong (" + ordered.Count + " model khả dụng).");
+            if (!string.IsNullOrEmpty(preferred))
+            {
+                Ui.Info("Model mặc định: " + preferred);
+            }
             try
             {
                 Ui.Info("Gói: " + Gateway.Check(key).Summary);
@@ -208,34 +245,270 @@ namespace ZenCli
 
         private static int Status()
         {
-            Account account = Store.Load();
+            bool imported;
+            Account account = Store.LoadOrImport(out imported);
             if (account == null)
             {
                 Ui.Warn("Chưa đăng nhập. Gõ `zenapi` hoặc `zenapi login`.");
                 return 1;
             }
+
             KeyStatus status = Gateway.Check(account.Key);
-            Console.WriteLine("Key:      " + Mask(account.Key));
-            Console.WriteLine("Gói:      " + status.Summary);
-            Console.WriteLine("Trạng thái: " + (status.Active ? "đang hoạt động" : status.Status));
-            Console.WriteLine("Engine:   OpenCode " + Engine.InstalledVersion());
-            Console.WriteLine("zenapi:   " + Version);
+            string preferred = Store.LoadPreferredModel();
+            if (string.IsNullOrEmpty(preferred))
+            {
+                List<string> saved = ModelCatalog.Order(Store.LoadModels());
+                preferred = saved.FirstOrDefault() ?? "(tự chọn khi chạy)";
+            }
+
+            Ui.Banner();
+            if (imported)
+            {
+                Ui.Info("Nguồn key : Đồng bộ tự động từ ZendiKey Setup");
+            }
+            Ui.Info("Key       : " + Mask(account.Key));
+            Ui.Info("Gói       : " + status.Summary);
+            if (!status.UnlimitedQuota && status.TotalQuota > 0)
+            {
+                Ui.Info("Quota     : " + Ui.QuotaBar(status.RemainQuota, status.TotalQuota));
+            }
+            Ui.Info("Trạng thái: " + (status.Active ? "Đang hoạt động" : (string.IsNullOrEmpty(status.Status) ? "Không hoạt động" : status.Status)));
+            Ui.Info("Model     : " + preferred);
+            Ui.Info("ZEN Engine: " + Engine.InstalledVersion());
+            Ui.Info("ZEN CLI   : " + Version);
+            Console.WriteLine();
             return status.Active ? 0 : 1;
         }
 
         private static int ListModels()
         {
-            Account account = Store.Load();
+            bool imported;
+            Account account = Store.LoadOrImport(out imported);
             if (account == null)
             {
                 Ui.Warn("Chưa đăng nhập. Gõ `zenapi login`.");
                 return 1;
             }
-            List<string> models;
+
+            List<string> models = FetchModelsWithCache(account.Key);
+            List<string> ordered = ModelCatalog.Order(models);
+            string current = ModelCatalog.PickDefault(ordered, Store.LoadPreferredModel());
+            string small = ModelCatalog.PickSmall(ordered, current);
+
+            Ui.Banner();
+            string[] groups = { "GPT / Codex", "Claude", "Gemini", "Khác" };
+            foreach (string group in groups)
+            {
+                List<string> items = ordered.Where(delegate(string m) { return ModelCatalog.GroupOf(m) == group; }).ToList();
+                if (items.Count == 0)
+                {
+                    continue;
+                }
+                Ui.Section(group + " (" + items.Count + ")");
+                foreach (string model in items)
+                {
+                    ModelInfo info = ModelCatalog.Describe(model);
+                    string marker = string.Equals(model, current, StringComparison.OrdinalIgnoreCase)
+                        ? "★ "
+                        : (string.Equals(model, small, StringComparison.OrdinalIgnoreCase) ? "· " : "  ");
+                    string tag = string.Equals(model, current, StringComparison.OrdinalIgnoreCase)
+                        ? " [mặc định]"
+                        : (string.Equals(model, small, StringComparison.OrdinalIgnoreCase) ? " [nhanh]" : string.Empty);
+                    Console.WriteLine(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "  {0}{1,-24} {2,-22} context {3}{4}",
+                        marker,
+                        model,
+                        info.Name,
+                        ModelCatalog.FormatTokens(info.Context),
+                        tag));
+                }
+            }
+
+            Console.WriteLine();
+            Ui.Info("Đổi model nhanh: `zenapi model <tên>` hoặc `/models` trong ZEN CLI.");
+            return 0;
+        }
+
+        private static int SelectModel(string requested)
+        {
+            bool imported;
+            Account account = Store.LoadOrImport(out imported);
+            if (account == null)
+            {
+                Ui.Warn("Chưa đăng nhập. Gõ `zenapi login`.");
+                return 1;
+            }
+
+            List<string> models = FetchModelsWithCache(account.Key);
+            List<string> ordered = ModelCatalog.Order(models);
+            if (ordered.Count == 0)
+            {
+                Ui.Error("Gói hiện tại không có model nào khả dụng.");
+                return 1;
+            }
+
+            string current = ModelCatalog.PickDefault(ordered, Store.LoadPreferredModel());
+            string picked = null;
+
+            if (!string.IsNullOrWhiteSpace(requested))
+            {
+                string query = requested.Trim();
+                if (query.StartsWith("zen/", StringComparison.OrdinalIgnoreCase))
+                {
+                    query = query.Substring(4);
+                }
+                picked = ordered.FirstOrDefault(delegate(string m) { return string.Equals(m, query, StringComparison.OrdinalIgnoreCase); });
+                if (picked == null)
+                {
+                    List<string> partial = ordered.Where(delegate(string m) { return m.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0; }).ToList();
+                    if (partial.Count == 1)
+                    {
+                        picked = partial[0];
+                    }
+                }
+                if (picked == null)
+                {
+                    Ui.Error("Không tìm thấy model \"" + query + "\". Chạy `zenapi models` để xem danh sách.");
+                    return 1;
+                }
+            }
+            else
+            {
+                Ui.Banner();
+                Ui.Info("Chọn model mặc định cho ZEN CLI (đang dùng: " + current + "):");
+                Console.WriteLine();
+                for (int i = 0; i < ordered.Count; i++)
+                {
+                    string m = ordered[i];
+                    string mark = string.Equals(m, current, StringComparison.OrdinalIgnoreCase) ? " *" : "";
+                    Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "  {0,2}. {1,-26} ({2}){3}", i + 1, m, ModelCatalog.Describe(m).Name, mark));
+                }
+                Console.WriteLine();
+                Console.Write("Nhập số thứ tự hoặc tên model (Enter để giữ nguyên): ");
+                string answer = (Console.ReadLine() ?? string.Empty).Trim();
+                if (answer.Length == 0)
+                {
+                    Ui.Info("Giữ nguyên model: " + current);
+                    return 0;
+                }
+                int idx;
+                if (int.TryParse(answer, out idx) && idx >= 1 && idx <= ordered.Count)
+                {
+                    picked = ordered[idx - 1];
+                }
+                else
+                {
+                    picked = ordered.FirstOrDefault(delegate(string m) { return string.Equals(m, answer, StringComparison.OrdinalIgnoreCase); });
+                }
+                if (picked == null)
+                {
+                    Ui.Error("Lựa chọn không hợp lệ.");
+                    return 1;
+                }
+            }
+
+            Store.SavePreferredModel(picked);
+            ConfigWriter.Write(models, picked);
+            Ui.Ok("Đã đặt model mặc định: " + picked + " (" + ModelCatalog.Describe(picked).Name + ")");
+            return 0;
+        }
+
+        private static int Doctor()
+        {
+            Ui.Banner();
+            bool okAll = true;
+
+            bool imported;
+            Account account = Store.LoadOrImport(out imported);
+            if (account == null)
+            {
+                Ui.Error("Key: chưa đăng nhập (chạy `zenapi login` hoặc thiết lập bằng ZendiKey Setup).");
+                okAll = false;
+            }
+            else
+            {
+                Ui.Ok("Key: " + Mask(account.Key) + (imported ? " (đồng bộ từ ZendiKey Setup)" : string.Empty));
+            }
+
+            if (account != null)
+            {
+                try
+                {
+                    KeyStatus status = Gateway.Check(account.Key);
+                    if (status.Active)
+                    {
+                        Ui.Ok("ZendiKey Gateway: kết nối tốt | " + status.Summary);
+                    }
+                    else
+                    {
+                        Ui.Warn("ZendiKey Gateway: key không hoạt động (" + status.Status + ")");
+                        okAll = false;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Ui.Error("ZendiKey Gateway: lỗi kiểm tra (" + Gateway.SanitizeMessage(ex.Message) + ")");
+                    okAll = false;
+                }
+
+                try
+                {
+                    List<string> models = Gateway.ListModels(account.Key);
+                    Store.SaveModels(models);
+                    List<string> chatModels = ModelCatalog.Order(models);
+                    Ui.Ok("Models: " + chatModels.Count + " model chat sẵn sàng (mặc định: " + ModelCatalog.PickDefault(chatModels, Store.LoadPreferredModel()) + ")");
+                }
+                catch (Exception ex)
+                {
+                    Ui.Error("Models: không tải được danh sách (" + Gateway.SanitizeMessage(ex.Message) + ")");
+                    okAll = false;
+                }
+            }
+
+            string engineVer = Engine.InstalledVersion();
+            if (File.Exists(Paths.EngineExe) && engineVer == EngineVersion)
+            {
+                Ui.Ok("ZEN Engine: " + engineVer + " (sẵn sàng)");
+            }
+            else if (File.Exists(Paths.EngineExe))
+            {
+                Ui.Warn("ZEN Engine: đang ở bản " + engineVer + " (bản khuyến nghị " + EngineVersion + ", chạy `zenapi` để tự cập nhật)");
+            }
+            else
+            {
+                Ui.Warn("ZEN Engine: chưa tải (chạy `zenapi` sẽ tự tải lần đầu)");
+            }
+
+            if (Installer.IsInUserPath(Paths.InstallDir))
+            {
+                Ui.Ok("PATH hệ thống: đã cấu hình `zenapi`");
+            }
+            else
+            {
+                Ui.Warn("PATH hệ thống: chưa có `" + Paths.InstallDir + "` (chạy `zenapi install` để thêm)");
+            }
+
+            if (File.Exists(Paths.EngineConfig))
+            {
+                Ui.Ok("Cấu hình: " + Paths.EngineConfig);
+            }
+            else
+            {
+                Ui.Info("Cấu hình: sẽ được tạo tự động khi chạy `zenapi`.");
+            }
+
+            Console.WriteLine();
+            return okAll ? 0 : 1;
+        }
+
+        private static List<string> FetchModelsWithCache(string key)
+        {
             try
             {
-                models = Gateway.ListModels(account.Key);
+                List<string> models = Gateway.ListModels(key);
                 Store.SaveModels(models);
+                return models;
             }
             catch (GatewayAuthException)
             {
@@ -243,41 +516,36 @@ namespace ZenCli
             }
             catch (Exception ex)
             {
-                models = Store.LoadModels();
-                if (models.Count == 0)
+                List<string> cached = Store.LoadModels();
+                if (cached.Count == 0)
                 {
-                    throw;
+                    throw new InvalidOperationException(Gateway.SanitizeMessage(ex.Message));
                 }
-                Ui.Warn("Không kết nối được zendigikey.shop (" + ex.Message + "), hiện danh sách đã lưu.");
+                Ui.Warn("Không kết nối được ZendiKey Gateway (" + Gateway.SanitizeMessage(ex.Message) + "), dùng danh sách đã lưu.");
+                return cached;
             }
-            foreach (string model in ModelCatalog.Order(models))
-            {
-                ModelInfo info = ModelCatalog.Describe(model);
-                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "  {0,-24} {1,-22} context {2}", model, info.Name, ModelCatalog.FormatTokens(info.Context)));
-            }
-            Console.WriteLine();
-            Console.WriteLine("Trong ZEN CLI gõ /models để đổi model, hoặc chạy: zenapi -m zen/<model>");
-            return 0;
         }
 
         private static void Help()
         {
-            Console.WriteLine("ZEN CLI " + Version + " - AI coding agent trong terminal, chạy bằng key zendigikey.shop");
+            Console.WriteLine("ZEN CLI " + Version + " - AI coding agent trong terminal, powered by ZendiKey");
             Console.WriteLine();
-            Console.WriteLine("  zenapi                 mở ZEN CLI trong thư mục hiện tại (lần đầu sẽ hỏi mã/key)");
-            Console.WriteLine("  zenapi login [mã|key]  đăng nhập bằng mã ZEN-XXX-XXX-XXX hoặc key sk-...");
-            Console.WriteLine("  zenapi status          xem gói, số dư, hạn dùng");
-            Console.WriteLine("  zenapi models          xem model của gói");
+            Console.WriteLine("  zenapi                 mở ZEN CLI trong thư mục hiện tại (tự đồng bộ key hoặc hỏi mã/key)");
+            Console.WriteLine("  zenapi login [mã|key]  đăng nhập bằng mã ZEN-XXX-XXX-XXX, key sk-... hoặc link");
+            Console.WriteLine("  zenapi status          xem gói, thanh quota, hạn dùng, model mặc định");
+            Console.WriteLine("  zenapi models          xem danh sách model theo nhóm của gói");
+            Console.WriteLine("  zenapi model [tên]     chọn / đổi model mặc định");
+            Console.WriteLine("  zenapi doctor          kiểm tra nhanh key, gateway, engine, PATH");
             Console.WriteLine("  zenapi update          cập nhật ZEN CLI");
-            Console.WriteLine("  zenapi logout          xoá key đã lưu");
+            Console.WriteLine("  zenapi logout          xoá key đã lưu trên ZEN CLI");
             Console.WriteLine("  zenapi uninstall       gỡ ZEN CLI");
             Console.WriteLine();
-            Console.WriteLine("Mọi lệnh khác được chuyển cho engine, ví dụ:");
+            Console.WriteLine("Chạy nhanh không cần TUI:");
             Console.WriteLine("  zenapi -c              tiếp tục phiên gần nhất");
-            Console.WriteLine("  zenapi run \"...\"       chạy một yêu cầu không cần giao diện");
-            Console.WriteLine("  zenapi -m zen/gemini-4-argon");
+            Console.WriteLine("  zenapi run \"...\"       chạy 1 yêu cầu trực tiếp trong terminal");
+            Console.WriteLine("  zenapi -m zen/gpt-6.2-sol");
             Console.WriteLine();
-            Console.WriteLine("Trong giao diện: /models đổi model, /new phiên mới, /sessions phiên cũ, Tab đổi Build/Plan, /help.");
+            Console.WriteLine("Trong giao diện TUI: /models đổi model, /new phiên mới, /sessions phiên cũ, Tab đổi Build/Plan, /help.");
         }
 
         /// <summary>Everything after the executable name, quoting preserved, for pass-through.</summary>
@@ -316,15 +584,21 @@ namespace ZenCli
         internal static readonly string InstallDir = Path.Combine(LocalAppData, "Programs", "ZenCLI");
         internal static readonly string InstalledExe = Path.Combine(InstallDir, "zenapi.exe");
         internal static readonly string EngineDir = Path.Combine(InstallDir, "engine");
-        internal static readonly string EngineExe = Path.Combine(EngineDir, "opencode.exe");
+        internal static readonly string EngineExe = Path.Combine(EngineDir, "zen-engine.exe");
+        internal static readonly string LegacyEngineExe = Path.Combine(EngineDir, "opencode.exe");
         internal static readonly string EngineVersionFile = Path.Combine(EngineDir, "version.txt");
+
         internal static readonly string DataDir = Path.Combine(LocalAppData, "ZenCLI");
         internal static readonly string CredentialFile = Path.Combine(DataDir, "credential.dat");
         internal static readonly string ModelsFile = Path.Combine(DataDir, "models.txt");
         internal static readonly string StateFile = Path.Combine(DataDir, "state.txt");
+
+        internal static readonly string ZendiKeySetupCredentialFile = Path.Combine(LocalAppData, "ZendiKey Setup", "credential.dat");
+
         internal static readonly string ConfigHome = Path.Combine(DataDir, "config");
-        internal static readonly string OpenCodeConfigDir = Path.Combine(ConfigHome, "opencode");
-        internal static readonly string OpenCodeConfig = Path.Combine(OpenCodeConfigDir, "opencode.json");
+        // Engine reads $XDG_CONFIG_HOME/opencode/opencode.json and $XDG_STATE_HOME/opencode/model.json.
+        internal static readonly string EngineConfigDir = Path.Combine(ConfigHome, "opencode");
+        internal static readonly string EngineConfig = Path.Combine(EngineConfigDir, "opencode.json");
         internal static readonly string DataHome = Path.Combine(DataDir, "data");
         internal static readonly string CacheHome = Path.Combine(DataDir, "cache");
         internal static readonly string StateHome = Path.Combine(DataDir, "state");
@@ -338,18 +612,50 @@ namespace ZenCli
     internal static class Store
     {
         private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("ZEN CLI credential v1");
+        private static readonly byte[] SetupEntropy = Encoding.UTF8.GetBytes("ZendiKey Setup credential storage v1");
 
         internal static Account Load()
         {
+            return LoadFrom(Paths.CredentialFile, Entropy);
+        }
+
+        internal static Account LoadOrImport(out bool imported)
+        {
+            imported = false;
+            Account own = Load();
+            if (own != null)
+            {
+                return own;
+            }
+
+            Account fromSetup = LoadFrom(Paths.ZendiKeySetupCredentialFile, SetupEntropy);
+            if (fromSetup != null && fromSetup.Key.StartsWith("sk-", StringComparison.OrdinalIgnoreCase))
+            {
+                Save(fromSetup.Key);
+                imported = true;
+                return fromSetup;
+            }
+            return null;
+        }
+
+        private static Account LoadFrom(string path, byte[] entropy)
+        {
             try
             {
-                if (!File.Exists(Paths.CredentialFile))
+                if (!File.Exists(path))
                 {
                     return null;
                 }
-                byte[] plain = ProtectedData.Unprotect(File.ReadAllBytes(Paths.CredentialFile), Entropy, DataProtectionScope.CurrentUser);
-                string key = Encoding.UTF8.GetString(plain).Trim();
-                return key.Length == 0 ? null : new Account { Key = key };
+                byte[] plain = ProtectedData.Unprotect(File.ReadAllBytes(path), entropy, DataProtectionScope.CurrentUser);
+                try
+                {
+                    string key = Encoding.UTF8.GetString(plain).Trim();
+                    return key.Length == 0 ? null : new Account { Key = key };
+                }
+                finally
+                {
+                    Array.Clear(plain, 0, plain.Length);
+                }
             }
             catch
             {
@@ -360,8 +666,16 @@ namespace ZenCli
         internal static void Save(string key)
         {
             Directory.CreateDirectory(Paths.DataDir);
-            byte[] data = ProtectedData.Protect(Encoding.UTF8.GetBytes(key.Trim()), Entropy, DataProtectionScope.CurrentUser);
-            File.WriteAllBytes(Paths.CredentialFile, data);
+            byte[] plain = Encoding.UTF8.GetBytes(key.Trim());
+            try
+            {
+                byte[] data = ProtectedData.Protect(plain, Entropy, DataProtectionScope.CurrentUser);
+                File.WriteAllBytes(Paths.CredentialFile, data);
+            }
+            finally
+            {
+                Array.Clear(plain, 0, plain.Length);
+            }
         }
 
         internal static void Clear()
@@ -383,22 +697,66 @@ namespace ZenCli
                 : new List<string>();
         }
 
-        /// <summary>The model the customer last picked in /models (OpenCode remembers it in its state file).</summary>
+        /// <summary>The model the user picked via `zenapi model` or `/models` inside TUI.</summary>
         internal static string LoadPreferredModel()
         {
             try
             {
                 string file = Path.Combine(Paths.StateHome, "opencode", "model.json");
-                if (!File.Exists(file))
+                if (File.Exists(file))
                 {
-                    return null;
+                    Match m = Regex.Match(File.ReadAllText(file), "\"providerID\"\\s*:\\s*\"zen\"\\s*,\\s*\"modelID\"\\s*:\\s*\"([^\"]+)\"");
+                    if (m.Success)
+                    {
+                        return m.Groups[1].Value;
+                    }
                 }
-                Match m = Regex.Match(File.ReadAllText(file), "\"providerID\"\\s*:\\s*\"zen\"\\s*,\\s*\"modelID\"\\s*:\\s*\"([^\"]+)\"");
-                return m.Success ? m.Groups[1].Value : null;
             }
             catch
             {
-                return null;
+            }
+            return ReadState("preferred_model");
+        }
+
+        internal static void SavePreferredModel(string model)
+        {
+            WriteState("preferred_model", model);
+            try
+            {
+                string stateDir = Path.Combine(Paths.StateHome, "opencode");
+                Directory.CreateDirectory(stateDir);
+                string file = Path.Combine(stateDir, "model.json");
+                Dictionary<string, object> root = File.Exists(file) ? Json.Parse(File.ReadAllText(file)) : new Dictionary<string, object>();
+                List<object> recent = new List<object>();
+                recent.Add(new Dictionary<string, object>
+                {
+                    { "providerID", "zen" },
+                    { "modelID", model }
+                });
+                object existingObj;
+                if (root.TryGetValue("recent", out existingObj) && existingObj is System.Collections.IEnumerable)
+                {
+                    foreach (object item in (System.Collections.IEnumerable)existingObj)
+                    {
+                        Dictionary<string, object> dict = item as Dictionary<string, object>;
+                        if (dict != null &&
+                            string.Equals(Gateway.Str(dict, "providerID"), "zen", StringComparison.Ordinal) &&
+                            string.Equals(Gateway.Str(dict, "modelID"), model, StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+                        recent.Add(item);
+                        if (recent.Count >= 10)
+                        {
+                            break;
+                        }
+                    }
+                }
+                root["recent"] = recent;
+                File.WriteAllText(file, Json.Pretty(root) + Environment.NewLine, new UTF8Encoding(false));
+            }
+            catch
+            {
             }
         }
 
@@ -406,6 +764,10 @@ namespace ZenCli
         {
             try
             {
+                if (!File.Exists(Paths.StateFile))
+                {
+                    return null;
+                }
                 foreach (string line in File.ReadAllLines(Paths.StateFile))
                 {
                     if (line.StartsWith(name + "=", StringComparison.Ordinal))
@@ -469,21 +831,80 @@ namespace ZenCli
     {
         internal bool Active { get; set; }
         internal string Status { get; set; }
+        internal long RemainQuota { get; set; }
+        internal long TotalQuota { get; set; }
+        internal bool UnlimitedQuota { get; set; }
         internal string Summary { get; set; }
     }
 
     internal static class Gateway
     {
         private static readonly Regex CodePattern = new Regex(@"^\s*ZEN-[A-Z0-9]{3}-[A-Z0-9]{3}-[A-Z0-9]{3}\s*$", RegexOptions.IgnoreCase);
+        private static readonly HttpClient SharedClient = CreateClient();
+
+        private static HttpClient CreateClient()
+        {
+            HttpClient client = new HttpClient();
+            client.Timeout = TimeSpan.FromSeconds(30);
+            client.DefaultRequestHeaders.Add("User-Agent", "zenapi/" + Program.Version);
+            return client;
+        }
+
+        internal static string SanitizeMessage(string message)
+        {
+            if (string.IsNullOrEmpty(message))
+            {
+                return string.Empty;
+            }
+            string cleaned = Regex.Replace(message, @"https?://[^\s/$.?#]*(zendigikey\.shop)[^\s]*", "ZendiKey Gateway", RegexOptions.IgnoreCase);
+            cleaned = Regex.Replace(cleaned, @"\b(api\.)?zendigikey\.shop\b", "ZendiKey Gateway", RegexOptions.IgnoreCase);
+            return cleaned;
+        }
 
         internal static bool IsZenCode(string value)
         {
             return !string.IsNullOrWhiteSpace(value) && CodePattern.IsMatch(value);
         }
 
+        internal static string NormalizeCode(string value)
+        {
+            return (value ?? string.Empty).Trim().ToUpperInvariant();
+        }
+
+        internal static string ExtractKeyOrCode(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return string.Empty;
+            }
+            string value = raw.Trim().Trim('"', '\'');
+            if (value.StartsWith("zendikey://", StringComparison.OrdinalIgnoreCase))
+            {
+                int q = value.IndexOf('?');
+                if (q >= 0)
+                {
+                    value = value.Substring(0, q);
+                }
+                value = Uri.UnescapeDataString(value);
+                string[] parts = value.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length > 0)
+                {
+                    value = parts[parts.Length - 1].Trim();
+                }
+            }
+            if (IsZenCode(value))
+            {
+                return NormalizeCode(value);
+            }
+            if (value.StartsWith("sk-", StringComparison.OrdinalIgnoreCase) && value.Length >= 10)
+            {
+                return value;
+            }
+            return string.Empty;
+        }
+
         internal static List<string> ListModels(string key)
         {
-            // The gateway sits behind Cloudflare; a single 5xx is common, so retry a couple of times.
             for (int attempt = 1; ; attempt++)
             {
                 try
@@ -500,17 +921,17 @@ namespace ZenCli
                     {
                         throw;
                     }
-                    System.Threading.Thread.Sleep(1500 * attempt);
+                    Thread.Sleep(1200 * attempt);
                 }
             }
         }
 
         private static List<string> ListModelsOnce(string key)
         {
-            using (HttpClient client = Client(TimeSpan.FromSeconds(20)))
+            using (HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, Program.BaseUrl + "/models"))
             {
-                client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", key);
-                using (HttpResponseMessage response = client.GetAsync(Program.BaseUrl + "/models").GetAwaiter().GetResult())
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+                using (HttpResponseMessage response = SharedClient.SendAsync(request).GetAwaiter().GetResult())
                 {
                     string body = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
                     if ((int)response.StatusCode == 401 || (int)response.StatusCode == 403)
@@ -533,7 +954,7 @@ namespace ZenCli
                             if (model != null && model.TryGetValue("id", out id) && id != null)
                             {
                                 string name = Convert.ToString(id, CultureInfo.InvariantCulture);
-                                if (!models.Contains(name))
+                                if (!string.IsNullOrWhiteSpace(name) && !models.Contains(name))
                                 {
                                     models.Add(name);
                                 }
@@ -547,7 +968,7 @@ namespace ZenCli
 
         internal static ClaimResult Claim(string code)
         {
-            code = code.Trim().ToUpperInvariant();
+            code = NormalizeCode(code);
             Dictionary<string, object> first = PostPublic("/api/public/claim-key-code", "code", code);
             bool recovered = false;
             if (!Success(first))
@@ -564,7 +985,7 @@ namespace ZenCli
                 }
                 recovered = true;
             }
-            Dictionary<string, object> data = first["data"] as Dictionary<string, object> ?? new Dictionary<string, object>();
+            Dictionary<string, object> data = first.ContainsKey("data") ? (first["data"] as Dictionary<string, object> ?? new Dictionary<string, object>()) : new Dictionary<string, object>();
             string key = Str(data, "key");
             if (key.Length == 0)
             {
@@ -585,44 +1006,56 @@ namespace ZenCli
             {
                 throw new InvalidOperationException(Str(root, "message"));
             }
-            Dictionary<string, object> data = root["data"] as Dictionary<string, object> ?? new Dictionary<string, object>();
+            Dictionary<string, object> data = root.ContainsKey("data") ? (root["data"] as Dictionary<string, object> ?? new Dictionary<string, object>()) : new Dictionary<string, object>();
             bool unlimited = Bool(data, "unlimited_quota");
-            string summary = Package(Str(data, "product"), Long(data, "total_quota"), unlimited);
+            long remain = Long(data, "remain_quota");
+            long total = Long(data, "total_quota");
+            string summary = Package(Str(data, "product"), total, unlimited);
             if (!unlimited)
             {
-                summary += " | còn " + Quota(Long(data, "remain_quota"));
+                summary += " | còn " + Quota(remain);
             }
             summary += Expiry(Long(data, "expired_time"), " | đến ");
-            return new KeyStatus { Active = Bool(data, "active"), Status = Str(data, "status"), Summary = summary };
+            return new KeyStatus
+            {
+                Active = Bool(data, "active"),
+                Status = Str(data, "status"),
+                RemainQuota = remain,
+                TotalQuota = total,
+                UnlimitedQuota = unlimited,
+                Summary = summary
+            };
         }
 
         private static Dictionary<string, object> PostPublic(string path, string field, string value)
         {
-            using (HttpClient client = Client(TimeSpan.FromSeconds(30)))
+            Exception lastError = null;
+            string[] sites = { Program.Site, Program.FallbackSite };
+            foreach (string site in sites)
             {
-                string payload = new JavaScriptSerializer().Serialize(new Dictionary<string, object> { { field, value } });
-                using (StringContent content = new StringContent(payload, Encoding.UTF8, "application/json"))
-                using (HttpResponseMessage response = client.PostAsync(Program.Site + path, content).GetAwaiter().GetResult())
+                try
                 {
-                    string body = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-                    try
+                    string payload = new JavaScriptSerializer().Serialize(new Dictionary<string, object> { { field, value } });
+                    using (StringContent content = new StringContent(payload, Encoding.UTF8, "application/json"))
+                    using (HttpResponseMessage response = SharedClient.PostAsync(site + path, content).GetAwaiter().GetResult())
                     {
-                        return Json.Parse(body);
-                    }
-                    catch
-                    {
-                        throw new InvalidOperationException("Gateway trả HTTP " + (int)response.StatusCode);
+                        string body = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                        try
+                        {
+                            return Json.Parse(body);
+                        }
+                        catch
+                        {
+                            throw new InvalidOperationException("ZendiKey Gateway trả HTTP " + (int)response.StatusCode);
+                        }
                     }
                 }
+                catch (Exception ex)
+                {
+                    lastError = ex;
+                }
             }
-        }
-
-        private static HttpClient Client(TimeSpan timeout)
-        {
-            HttpClient client = new HttpClient();
-            client.Timeout = timeout;
-            client.DefaultRequestHeaders.Add("User-Agent", "zenapi/" + Program.Version);
-            return client;
+            throw lastError ?? new InvalidOperationException("Không kết nối được ZendiKey Gateway.");
         }
 
         private static string ErrorMessage(string body, HttpStatusCode status)
@@ -634,7 +1067,7 @@ namespace ZenCli
                 string message = error != null ? Str(error, "message") : Str(root, "message");
                 if (message.Length > 0)
                 {
-                    return message;
+                    return SanitizeMessage(message);
                 }
             }
             catch
@@ -675,7 +1108,7 @@ namespace ZenCli
             return double.TryParse(Str(values, name), NumberStyles.Any, CultureInfo.InvariantCulture, out parsed) ? (long)parsed : 0;
         }
 
-        private static string Package(string product, long quota, bool unlimited)
+        internal static string Package(string product, long quota, bool unlimited)
         {
             return (product.Length == 0 ? "KEY" : product.ToUpperInvariant()) + " " + (unlimited ? "UNLIMITED" : Quota(quota));
         }
@@ -722,26 +1155,48 @@ namespace ZenCli
     {
         private static readonly string[] Preference =
         {
-            "gpt-6.1-sol", "gpt-6-sol", "gpt-6-astra", "gpt-5.6-sol", "gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna",
+            "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol",
+            "gpt-6-sol", "gpt-6-astra", "gpt-5.6-sol", "gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna",
             "gemini-4-argon", "gemini-3.8-flash", "gemini-3-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite",
-            "claude-opus-5", "claude-sonnet-5", "claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"
+            "claude-opus-5.5", "claude-sonnet-5.5", "claude-haiku-5.5",
+            "claude-opus-5", "claude-sonnet-5",
+            "claude-opus-4.8", "claude-opus-4.7", "claude-opus-4.6", "claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"
         };
 
         private static readonly string[] SmallPreference =
         {
-            "gpt-5.6-luna", "gpt-6-luna", "gemini-3-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite", "claude-haiku-4-5"
+            "gpt-5.6-luna", "gpt-6-luna", "gemini-3-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite",
+            "claude-haiku-5.5", "claude-haiku-4-5"
         };
 
-        /// <summary>Image-only models cannot drive an agent; keep them out of the picker.</summary>
+        /// <summary>Image-only / audio-only models cannot drive a coding agent; keep them out.</summary>
         internal static bool IsChatModel(string model)
         {
             string m = model.ToLowerInvariant();
             return !(m.Contains("-image") || m.Contains("dall-e") || m.Contains("embedding") || m.Contains("tts") || m.Contains("whisper") || m.StartsWith("tab_"));
         }
 
+        internal static string GroupOf(string model)
+        {
+            string m = model.ToLowerInvariant();
+            if (m.StartsWith("gpt-"))
+            {
+                return "GPT / Codex";
+            }
+            if (m.StartsWith("claude-"))
+            {
+                return "Claude";
+            }
+            if (m.StartsWith("gemini-"))
+            {
+                return "Gemini";
+            }
+            return "Khác";
+        }
+
         internal static List<string> Order(IEnumerable<string> models)
         {
-            List<string> list = models.Where(IsChatModel).ToList();
+            List<string> list = models.Where(IsChatModel).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             List<string> ordered = Preference.Where(delegate(string p) { return list.Contains(p); }).ToList();
             ordered.AddRange(list.Where(delegate(string m) { return !ordered.Contains(m); }).OrderBy(delegate(string m) { return m; }, StringComparer.OrdinalIgnoreCase));
             return ordered;
@@ -767,7 +1222,7 @@ namespace ZenCli
             string m = model.ToLowerInvariant();
             if (m.StartsWith("gpt-"))
             {
-                // GPT goes through the Responses API, like Codex.
+                // GPT routes through the Responses API.
                 return new ModelInfo { Name = Pretty(model), Context = 272000, Output = 128000, Npm = "@ai-sdk/openai", Reasoning = true, Attachments = true };
             }
             if (m.StartsWith("gemini-"))
@@ -823,7 +1278,7 @@ namespace ZenCli
 
     internal static class ConfigWriter
     {
-        internal static void Write(List<string> available, string preferred)
+        internal static Dictionary<string, object> BuildConfig(List<string> available, string preferred)
         {
             List<string> ordered = ModelCatalog.Order(available);
             if (ordered.Count == 0)
@@ -852,34 +1307,36 @@ namespace ZenCli
 
             Dictionary<string, object> provider = new Dictionary<string, object>();
             provider["npm"] = "@ai-sdk/openai-compatible";
-            provider["name"] = "ZenAPI";
+            provider["name"] = "ZendiKey";
             provider["options"] = new Dictionary<string, object>
             {
                 { "baseURL", Program.BaseUrl },
                 { "apiKey", "{env:ZEN_API_KEY}" },
                 { "timeout", 600000 },
-                // Fail a stalled stream (no chunk for 3 minutes) instead of hanging up to 10 minutes,
-                // so the agent can retry. Thinking pauses on the gateway stay well under this.
                 { "chunkTimeout", 180000 }
             };
             provider["models"] = models;
 
             Dictionary<string, object> config = new Dictionary<string, object>();
-            config["$schema"] = "https://opencode.ai/config.json";
             config["autoupdate"] = false;
             config["share"] = "disabled";
             config["enabled_providers"] = new[] { "zen" };
             config["model"] = "zen/" + main;
             config["small_model"] = "zen/" + small;
             config["provider"] = new Dictionary<string, object> { { "zen", provider } };
+            return config;
+        }
 
-            Directory.CreateDirectory(Paths.OpenCodeConfigDir);
-            File.WriteAllText(Paths.OpenCodeConfig, Json.Pretty(config) + Environment.NewLine, new UTF8Encoding(false));
+        internal static void Write(List<string> available, string preferred)
+        {
+            Dictionary<string, object> config = BuildConfig(available, preferred);
+            Directory.CreateDirectory(Paths.EngineConfigDir);
+            File.WriteAllText(Paths.EngineConfig, Json.Pretty(config) + Environment.NewLine, new UTF8Encoding(false));
             Resources.WriteBundled();
         }
     }
 
-    /// <summary>Global instructions and skills shipped inside zenapi.exe, written next to the config.</summary>
+    /// <summary>Global instructions and skills shipped inside zenapi.exe, written into config dir.</summary>
     internal static class Resources
     {
         internal static void WriteBundled()
@@ -887,13 +1344,12 @@ namespace ZenCli
             Assembly assembly = Assembly.GetExecutingAssembly();
             foreach (string name in assembly.GetManifestResourceNames())
             {
-                // Resource names are "zen/<relative/path>" (see build.ps1).
                 if (!name.StartsWith("zen/", StringComparison.Ordinal))
                 {
                     continue;
                 }
                 string relative = name.Substring(4).Replace('/', Path.DirectorySeparatorChar);
-                string target = Path.Combine(Paths.OpenCodeConfigDir, relative);
+                string target = Path.Combine(Paths.EngineConfigDir, relative);
                 using (Stream stream = assembly.GetManifestResourceStream(name))
                 using (MemoryStream copy = new MemoryStream())
                 {
@@ -926,6 +1382,7 @@ namespace ZenCli
 
         internal static void Ensure()
         {
+            Store.TryDelete(Paths.LegacyEngineExe);
             if (File.Exists(Paths.EngineExe) && InstalledVersion() == Program.EngineVersion)
             {
                 return;
@@ -935,38 +1392,46 @@ namespace ZenCli
 
         internal static void Download(string version)
         {
-            string asset = IsArm64() ? "opencode-windows-arm64.zip" : (SupportsAvx2() ? "opencode-windows-x64.zip" : "opencode-windows-x64-baseline.zip");
-            string url = "https://github.com/anomalyco/opencode/releases/download/v" + version + "/" + asset;
-            string archive = Path.Combine(Path.GetTempPath(), "zencli-" + version + "-" + asset);
-            Ui.Info("Đang tải engine ZEN CLI (" + asset + ", khoảng 60 MB, chỉ lần đầu)...");
+            string asset = SupportsAvx2() ? "zen-engine-windows-x64.zip" : "zen-engine-windows-x64-baseline.zip";
+            string url = "https://github.com/" + Program.ReleaseRepo + "/releases/download/v" + version + "/" + asset;
+            string archive = Path.Combine(Path.GetTempPath(), "zencli-engine-" + version + "-" + asset);
+            Ui.Info("Đang tải ZEN Engine " + version + " (~66 MB, chỉ tải lần đầu)...");
             Http.DownloadFile(url, archive);
 
             Directory.CreateDirectory(Paths.EngineDir);
             string pending = Paths.EngineExe + ".new";
-            using (ZipArchive zip = ZipFile.OpenRead(archive))
-            {
-                ZipArchiveEntry entry = zip.Entries.FirstOrDefault(delegate(ZipArchiveEntry e) { return e.Name.Equals("opencode.exe", StringComparison.OrdinalIgnoreCase); });
-                if (entry == null)
-                {
-                    throw new InvalidOperationException("File tải về không có opencode.exe.");
-                }
-                entry.ExtractToFile(pending, true);
-            }
-            Store.TryDelete(archive);
             try
             {
-                File.Copy(pending, Paths.EngineExe, true);
-            }
-            catch (IOException)
-            {
-                throw new InvalidOperationException("Engine đang chạy ở cửa sổ khác. Đóng hết ZEN CLI rồi thử lại.");
+                using (ZipArchive zip = ZipFile.OpenRead(archive))
+                {
+                    ZipArchiveEntry entry = zip.Entries.FirstOrDefault(delegate(ZipArchiveEntry e)
+                    {
+                        return e.Name.Equals("zen-engine.exe", StringComparison.OrdinalIgnoreCase) ||
+                               e.Name.Equals("opencode.exe", StringComparison.OrdinalIgnoreCase);
+                    });
+                    if (entry == null)
+                    {
+                        throw new InvalidOperationException("Gói tải về không chứa file chạy ZEN Engine.");
+                    }
+                    entry.ExtractToFile(pending, true);
+                }
+                try
+                {
+                    File.Copy(pending, Paths.EngineExe, true);
+                }
+                catch (IOException)
+                {
+                    throw new InvalidOperationException("ZEN CLI đang chạy ở cửa sổ khác. Hãy đóng hết rồi thử lại.");
+                }
+                Store.TryDelete(Paths.LegacyEngineExe);
+                File.WriteAllText(Paths.EngineVersionFile, version);
+                Ui.Ok("ZEN Engine sẵn sàng (" + version + ").");
             }
             finally
             {
+                Store.TryDelete(archive);
                 Store.TryDelete(pending);
             }
-            File.WriteAllText(Paths.EngineVersionFile, version);
-            Ui.Ok("Engine sẵn sàng (OpenCode " + version + ").");
         }
 
         internal static int Run(string key, string arguments)
@@ -980,7 +1445,6 @@ namespace ZenCli
             start.EnvironmentVariables["XDG_CACHE_HOME"] = Paths.CacheHome;
             start.EnvironmentVariables["XDG_STATE_HOME"] = Paths.StateHome;
             start.EnvironmentVariables["OPENCODE_DISABLE_AUTOUPDATE"] = "true";
-            // Never let a customer's own opencode/env config leak another provider or key in.
             start.EnvironmentVariables.Remove("OPENCODE_CONFIG");
             start.EnvironmentVariables.Remove("OPENCODE_CONFIG_DIR");
             start.EnvironmentVariables.Remove("OPENCODE_CONFIG_CONTENT");
@@ -1001,12 +1465,6 @@ namespace ZenCli
             }
         }
 
-        private static bool IsArm64()
-        {
-            string arch = Environment.GetEnvironmentVariable("PROCESSOR_ARCHITEW6432") ?? Environment.GetEnvironmentVariable("PROCESSOR_ARCHITECTURE") ?? string.Empty;
-            return arch.IndexOf("ARM64", StringComparison.OrdinalIgnoreCase) >= 0;
-        }
-
         [DllImport("kernel32.dll")]
         private static extern bool IsProcessorFeaturePresent(uint feature);
 
@@ -1014,7 +1472,6 @@ namespace ZenCli
         {
             try
             {
-                // PF_AVX2_INSTRUCTIONS_AVAILABLE = 40 (Windows 10 2004+). Unknown -> assume modern CPU.
                 return IsProcessorFeaturePresent(40) || Environment.OSVersion.Version.Build < 19041;
             }
             catch
@@ -1026,6 +1483,11 @@ namespace ZenCli
 
     internal static class Installer
     {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool MoveFileEx(string lpExistingFileName, string lpNewFileName, int dwFlags);
+
+        private const int MOVEFILE_DELAY_UNTIL_REBOOT = 4;
+
         internal static bool IsRunningInstalled()
         {
             return string.Equals(Path.GetFullPath(CurrentExe()), Path.GetFullPath(Paths.InstalledExe), StringComparison.OrdinalIgnoreCase);
@@ -1070,25 +1532,44 @@ namespace ZenCli
             }
             catch (Exception ex)
             {
-                Ui.Warn("Không xoá hết được: " + ex.Message);
+                Ui.Warn("Không xoá hết được dữ liệu: " + ex.Message);
             }
-            // The running exe cannot delete itself; schedule it.
+
+            if (File.Exists(Paths.InstalledExe))
+            {
+                try
+                {
+                    if (!IsRunningInstalled())
+                    {
+                        File.Delete(Paths.InstalledExe);
+                    }
+                    else
+                    {
+                        MoveFileEx(Paths.InstalledExe, null, MOVEFILE_DELAY_UNTIL_REBOOT);
+                        Ui.Info("File chạy đang mở nên sẽ tự động xoá khi khởi động lại máy.");
+                    }
+                }
+                catch
+                {
+                    MoveFileEx(Paths.InstalledExe, null, MOVEFILE_DELAY_UNTIL_REBOOT);
+                }
+            }
+
             try
             {
-                Process.Start(new ProcessStartInfo("cmd.exe", "/c timeout /t 2 >nul & del /f /q \"" + Paths.InstalledExe + "\" & rmdir \"" + Paths.InstallDir + "\"")
+                if (Directory.Exists(Paths.InstallDir) && Directory.GetFileSystemEntries(Paths.InstallDir).Length == 0)
                 {
-                    CreateNoWindow = true,
-                    UseShellExecute = false
-                });
+                    Directory.Delete(Paths.InstallDir, false);
+                }
             }
             catch
             {
             }
+
             Ui.Ok("Đã gỡ ZEN CLI.");
             return 0;
         }
 
-        /// <summary>Copies over a possibly running exe by moving the old one aside first.</summary>
         internal static void ReplaceFile(string source, string target)
         {
             string old = target + ".old";
@@ -1109,6 +1590,29 @@ namespace ZenCli
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, UIntPtr wParam, string lParam, uint flags, uint timeout, out UIntPtr result);
+
+        internal static bool IsInUserPath(string directory)
+        {
+            try
+            {
+                using (RegistryKey env = Registry.CurrentUser.OpenSubKey("Environment", false))
+                {
+                    if (env == null)
+                    {
+                        return false;
+                    }
+                    string current = Convert.ToString(env.GetValue("Path", string.Empty, RegistryValueOptions.DoNotExpandEnvironmentNames));
+                    return current.Split(';').Any(delegate(string p)
+                    {
+                        return string.Equals(p.Trim().TrimEnd('\\'), directory.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+                    });
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
 
         internal static bool AddUserPath(string directory)
         {
@@ -1199,7 +1703,6 @@ namespace ZenCli
             Http.DownloadFile("https://github.com/" + Program.ReleaseRepo + "/releases/download/" + latest + "/zenapi.exe", temp);
             Installer.ReplaceFile(temp, Paths.InstalledExe);
             Store.TryDelete(temp);
-            // Let the new build fetch the engine version it pins.
             Process.Start(new ProcessStartInfo(Paths.InstalledExe, "version") { UseShellExecute = false }).WaitForExit();
             Ui.Ok("Đã cập nhật lên " + latest + ".");
             return true;
@@ -1224,11 +1727,14 @@ namespace ZenCli
             }
         }
 
-        private static bool IsNewer(string tag, string current)
+        internal static bool IsNewer(string tag, string current)
         {
             Version a;
             Version b;
-            return System.Version.TryParse(tag.TrimStart('v', 'V'), out a) && System.Version.TryParse(current, out b) && a > b;
+            return !string.IsNullOrEmpty(tag) &&
+                   System.Version.TryParse(tag.TrimStart('v', 'V'), out a) &&
+                   System.Version.TryParse(current, out b) &&
+                   a > b;
         }
     }
 
@@ -1244,7 +1750,7 @@ namespace ZenCli
                 {
                     if (!response.IsSuccessStatusCode)
                     {
-                        throw new InvalidOperationException("Tải thất bại (HTTP " + (int)response.StatusCode + "): " + url);
+                        throw new InvalidOperationException("Tải thất bại (HTTP " + (int)response.StatusCode + ").");
                     }
                     long total = response.Content.Headers.ContentLength ?? -1;
                     using (Stream input = response.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
@@ -1356,8 +1862,17 @@ namespace ZenCli
     {
         internal static void Banner()
         {
-            Write(ConsoleColor.Red, "\n  ZEN CLI " + Program.Version);
-            Write(ConsoleColor.DarkGray, "  AI coding agent, chạy bằng key zendigikey.shop\n");
+            Console.WriteLine();
+            Write(ConsoleColor.Red, "  ▀▀▀█ █▀▀▀ █▄ █   █▀▀▀ █    ▀█▀");
+            Write(ConsoleColor.Red, "  ▄▀▀▀ █▀▀▀ █ ▀█   █    █     █ ");
+            Write(ConsoleColor.DarkRed, "  ▀▀▀▀ ▀▀▀▀ ▀  ▀   ▀▀▀▀ ▀▀▀▀ ▀▀▀");
+            Write(ConsoleColor.DarkGray, "  ZEN CLI " + Program.Version + "  •  AI coding agent powered by ZendiKey\n");
+        }
+
+        internal static void Section(string title)
+        {
+            Console.WriteLine();
+            Write(ConsoleColor.Cyan, "  " + title);
         }
 
         internal static void Info(string message)
@@ -1380,6 +1895,19 @@ namespace ZenCli
             Write(ConsoleColor.Red, "  ✗ " + message);
         }
 
+        internal static string QuotaBar(long remain, long total)
+        {
+            if (total <= 0)
+            {
+                return string.Empty;
+            }
+            double ratio = Math.Max(0d, Math.Min(1d, (double)remain / (double)total));
+            int filled = (int)Math.Round(ratio * 16);
+            string bar = new string('█', filled) + new string('░', 16 - filled);
+            int pct = (int)Math.Round(ratio * 100);
+            return "[" + bar + "] " + pct + "% (" + Gateway.Quota(remain) + " / " + Gateway.Quota(total) + ")";
+        }
+
         internal static void Pause()
         {
             Console.WriteLine();
@@ -1393,6 +1921,69 @@ namespace ZenCli
             Console.ForegroundColor = color;
             Console.WriteLine(message);
             Console.ForegroundColor = old;
+        }
+    }
+
+    internal static class SelfTests
+    {
+        private static int _passed;
+
+        internal static int Run()
+        {
+            _passed = 0;
+
+            Assert(Gateway.IsZenCode("zen-a1b-2c3-d4e"), "IsZenCode lowercase");
+            Assert(!Gateway.IsZenCode("sk-123456"), "IsZenCode rejects sk-");
+            Assert(Gateway.ExtractKeyOrCode("  zendikey://open/zen-abc-123-xyz?ref=1  ") == "ZEN-ABC-123-XYZ", "Extract deep link ZEN code");
+            Assert(Gateway.ExtractKeyOrCode("zendikey://key/sk-test1234567890") == "sk-test1234567890", "Extract deep link sk key");
+            Assert(Gateway.ExtractKeyOrCode("sk-abc123456789") == "sk-abc123456789", "Extract sk key");
+
+            Assert(Program.Mask("sk-1234567890abcdef") == "sk-123...cdef", "Mask key");
+            Assert(Gateway.Quota(5000000000L) == "5B", "Quota 64-bit billions");
+            Assert(Gateway.Quota(2500000L) == "2.5M", "Quota millions");
+
+            string sanitized = Gateway.SanitizeMessage("Failed calling https://api.zendigikey.shop/v1/models on zendigikey.shop");
+            Assert(sanitized.IndexOf("zendigikey.shop", StringComparison.OrdinalIgnoreCase) < 0, "Sanitize hides gateway URL");
+            Assert(sanitized.IndexOf("ZendiKey Gateway", StringComparison.Ordinal) >= 0, "Sanitize replaces with ZendiKey Gateway");
+
+            List<string> sampleModels = new List<string>
+            {
+                "claude-haiku-4-5", "gpt-6.1-sol", "dall-e-3", "gpt-6.2-sol", "claude-haiku-5.5", "gemini-4-argon"
+            };
+            List<string> ordered = ModelCatalog.Order(sampleModels);
+            Assert(!ordered.Contains("dall-e-3"), "Filter non-chat model");
+            Assert(ordered[0] == "gpt-6.2-sol", "Prefer gpt-6.2-sol first");
+            Assert(ordered.IndexOf("claude-haiku-5.5") < ordered.IndexOf("claude-haiku-4-5"), "Prefer claude-haiku-5.5 over 4.5");
+            Assert(ModelCatalog.GroupOf("gpt-6.2-sol") == "GPT / Codex", "Group GPT");
+            Assert(ModelCatalog.GroupOf("claude-opus-5") == "Claude", "Group Claude");
+            Assert(ModelCatalog.GroupOf("gemini-4-argon") == "Gemini", "Group Gemini");
+
+            Dictionary<string, object> cfg = ConfigWriter.BuildConfig(sampleModels, null);
+            Assert(Convert.ToString(cfg["model"]) == "zen/gpt-6.2-sol", "Default model in config");
+            Dictionary<string, object> providers = cfg["provider"] as Dictionary<string, object>;
+            Dictionary<string, object> zenProvider = providers["zen"] as Dictionary<string, object>;
+            Assert(Convert.ToString(zenProvider["name"]) == "ZendiKey", "Provider name ZendiKey");
+            Dictionary<string, object> zenOptions = zenProvider["options"] as Dictionary<string, object>;
+            Assert(Convert.ToString(zenOptions["baseURL"]) == Program.BaseUrl, "Provider baseURL matches");
+
+            Assert(Updater.IsNewer("v2.0.1", "2.0.0"), "Updater detects newer tag");
+            Assert(!Updater.IsNewer("v2.0.0", "2.0.0"), "Updater ignores same tag");
+
+            string pretty = Json.Pretty(new Dictionary<string, object> { { "ok", true }, { "n", 42 } });
+            Dictionary<string, object> parsed = Json.Parse(pretty);
+            Assert((bool)parsed["ok"] && Convert.ToInt32(parsed["n"], CultureInfo.InvariantCulture) == 42, "JSON roundtrip");
+
+            Ui.Ok("Self-test passed: " + _passed + " checks");
+            return 0;
+        }
+
+        private static void Assert(bool condition, string name)
+        {
+            if (!condition)
+            {
+                throw new InvalidOperationException("Self-test failed: " + name);
+            }
+            _passed++;
         }
     }
 }
